@@ -1,0 +1,129 @@
+# Contributor Workflow
+
+This page covers the build/test/CI commands, code conventions, generated-code rules, and the branch/issue workflow for changes to the framework itself.
+
+## Toolchain
+
+- Rust edition 2024, rustc 1.93+ (see root `Cargo.toml` `rust-version`).
+- Workspace lints: clippy `missing_safety_doc` is allowed; keep new code warning-free.
+- Formatting is enforced by `rustfmt` (`rustfmt.toml` at the root).
+
+## Build & check
+
+Run from the repository root:
+
+```sh
+# Format check (CI runs this)
+cargo fmt --all -- --check
+
+# Lint (CI runs this)
+cargo clippy --workspace --all-targets --locked
+
+# Type check (CI runs this)
+cargo check --workspace --all-targets --locked
+```
+
+Per-crate check:
+
+```sh
+cargo check -p cli --locked
+```
+
+## Tests
+
+```sh
+# Whole workspace
+cargo test --workspace
+
+# Single crate
+cargo test -p cli
+```
+
+CI runs `cargo test --workspace --locked -- --test-threads=1`: unit/harness tests run single-threaded because several `cli-core` tests share global registries and dictionary state. Doc-tests are disabled for `edit-tui` in its manifest (its vendored examples reference an internal `edit` alias not linked in the doctest harness).
+
+Heavy or large test suites and full workspace builds should be run on a GitHub Actions runner, not the local sandbox. Keep local work to lightweight edits, checks, and targeted crate tests. If load spikes, first look for a self-inflicted busy loop or runaway process before blaming the toolchain.
+
+### Test isolation
+
+Tests that share static stub state (command stubs, call counters, registered option/global fixtures) must hold the shared test lock (`OPT_TEST_LOCK` in `crates/cli/src/tui.rs`) so parallel cases do not pollute one another. When a test passes in isolation but fails intermittently in the full suite, check for a shared static missing this lock first.
+
+### Headless / no-pty harness
+
+Unit and harness tests must run without a real terminal, pty, or network connection. FFI callbacks are replaced with in-test stubs; the Tui is constructed in memory (arenas/framebuffer only) and never enters raw mode, the alternate screen, or reads a real tty. Snapshot tests feed a synthetic `Resize` input and read node text, layout rects, and the focus path from the framebuffer. The only child processes in tests are the locally built `neo-lolcat` binary under piped stdio; they do not require a pty.
+
+Do not add a test that depends on an interactive terminal, a live two-client session, or a listening socket; those stay manual or runner-only.
+
+## CI
+
+`.github/workflows/ci.yml` runs on every push and PR, across a matrix:
+
+- `ubuntu-latest` x86_64
+- `macos-15` aarch64
+- `macos-15-intel` x86_64
+- `windows-latest` x86_64
+
+Each job runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked`, `cargo check --workspace --all-targets --locked`, and `cargo test --workspace --locked`. Pre-commit hooks run the workspace check before each commit.
+
+### Known non-regressions
+
+Do not treat the following as failures introduced by your change:
+
+- AArch64 runners occasionally queue and cancel; re-run the job rather than reading it as a regression.
+- Pre-existing clippy warnings in auxiliary crates are not gated as errors (`-D warnings` is not set); do not add new warnings.
+
+## Release
+
+`.github/workflows/release.yml` triggers on pushing a `v*` tag.
+
+- A `build` job runs the same four-platform matrix as CI, builds with `cargo build --release`, and stages two archives per platform.
+- **cli archive**: the `cli` host binary, `cli_core` and `cli_standard` dynamic libraries, the user/developer/contributor documentation, `LICENSE`, and `README.md`.
+- **srv archive**: the `srv` host binary, `srv_core` and `srv_standard` dynamic libraries, the server guide, `LICENSE`, and `README.md`.
+- A `publish` job collects every platform archive and creates a pre-release. Release notes live under `docs/release-notes/<tag>.md` and are passed to the release via `body_path`.
+- Example/example-only plugins (`example`, `werewolf`) are not shipped in the archives. Cargo dep-info `*.d` files are removed from the staging tree before archiving; only binaries, shared libraries, documentation, `LICENSE`, and `README.md` ship.
+
+## Generated code rules (`cmd-gen`)
+
+- Command skeletons live under `crates/plugins/<plugin>/src/commands/` and are generated from `commands.yaml` by `cmd-gen`:
+
+  ```sh
+  cargo run -p cmd-gen -- plugins/<plugin>
+  ```
+
+- Generated files carry the `// NOT-MODIFIED-TAG: …` header. **If you hand-edit a generated file, delete that tag** so the next regeneration does not overwrite your changes.
+- New command directories follow the generated layout; do not hand-write an aggregated `mod.rs`.
+- `build.rs` uses `yaml2cmd-build` to produce the clap `Command` (`command.rs` in `OUT_DIR`) from the same YAML.
+
+## Localized strings (i18n)
+
+- Host dictionaries stay at the top level: `i18n/cli.toml` (host cli) and `i18n/srv.toml` (host srv handshake). Each plugin keeps its own dictionary at its root as `translations.toml` (next to `commands.yaml`). Four languages are kept: `en` (English, required), `zh` (Simplified Chinese / `zh-cn`), `zh-tw` (Traditional Chinese) and `ja` (Japanese). Add a `[key]` section with `en` plus the optional `zh`, `zh-tw`, `ja` columns; a missing column falls back along the per-language chain to English.
+- The plugin lookup module `src/trans.rs` (static, checked in) is generated by `cmd-gen` from `translations.toml` via `i18n-build`; do not hand-edit it. Host/srv code looks strings up through its generated module; a cli-side plugin reports its compiled-in entries to core with the five-argument `register_i18n_entry` hook during `on_init_plugin`, and resolves them later through `lookup_i18n`. The srv-standard plugin keeps its messages in its own generated module and does not report to core. Dictionary entries are owner-scoped and dropped on plugin unload. Placeholders (`{user}`, `{ip}`, `{target}`…) are filled by the caller with `replace` / `format!`.
+- Language resolution on the client: global option `LANGUAGE` first, then the environment in order `LANGUAGE` → `LC_ALL` → `LC_MESSAGES` → `LANG` (Windows falls back to the system preferred UI language), then English. Locale segments are lowercased, `_` normalized to `-`, and `.UTF-8`/`@` suffixes stripped before alias matching; a `:`-separated list takes the first non-empty segment. The server resolves its own process locale only. Unknown keys echo the key itself, so a typo surfaces at lookup time rather than panicking.
+- Locale codes and aliases: `en-us` accepts `en`/`en_US`; `zh-cn` accepts `zh`/`zh-hans`/`zh_CN`; `zh-tw` accepts `zh-hant`/`zh-hk`/`zh-mo`/`zh_HK`; `ja` accepts `ja-jp`. Fallback chains: `ja` → `zh-tw` → `zh-cn` → `en`; `zh-tw` → `zh-cn` → `en`; `zh-cn` → `en`; `en` is the final default.
+
+## Adding a crate
+
+1. Create the crate under `crates/` (or `crates/plugins/` for a plugin).
+2. Add its path to the root `Cargo.toml` `[workspace] members`.
+3. For a plugin cdylib, set `crate-type = ["cdylib"]` and wire the metadata/entry functions per the [developer contract](Plugin-Contract).
+
+## Branch and issue workflow
+
+- Open an issue before fixing a discovered problem; implement the fix, then close the corresponding issue.
+- Reference the issue number in the commit message and close-out comment so commits and closures map to specific issues.
+- Keep the working branch in sync with the base branch; push and let CI run. Per project preference, do not block on CI after pushing — review the previous run's conclusion before the next push.
+
+## Documentation updates
+
+After a code change, check whether `README.md` and the three documentation layers need to stay in sync:
+
+- `documentation/user` — concepts and usage
+- `documentation/developer` — plugin API and hooks
+- `documentation/contributor` — architecture and implementation
+
+When behavior, commands, hooks, or crate layout change, update the matching docs in the same change rather than leaving a follow-up.
+
+For i18n changes specifically:
+
+- Adding or renaming a dictionary key means touching every dictionary that owns it — host `i18n/cli.toml` / `i18n/srv.toml`, and the plugin `translations.toml` — keeping all four columns (`en`, `zh`, `zh-tw`, `ja`) consistent; an empty non-`en` column is allowed only until the translation lands, and it resolves through the fallback chain rather than failing.
+- After editing a plugin `translations.toml`, regenerate `src/trans.rs` with `cargo run -p cmd-gen -- plugins/<plugin>`; do not hand-edit the generated module.
+- Any change to a locale code, alias, resolution order, fallback chain, or FFI language ordinal must be reflected in the [i18n section](Architecture#9-internationalization-i18n), the [hooks reference](Hooks#i18n-dictionary), and the [user guide](User-Guide#interface-language).
